@@ -14,18 +14,16 @@ Makefile.nmake tst.nmake: FORCE
 	@echo ''			>> $@
 	@echo '# This file can be auto-regenerated with $$make -f Makefile.unx Makefile.nmake' >> $@
 	@echo ''			>> $@
-	@echo -n 'objs =' >> $@
+	@printf 'objs =' >> $@
 	@$(foreach o, $(subst /,\\,$(objs:.o=.obj)), printf " %s\n\t%s" \\ $(o) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
 	@echo 'INCLUDES   = $(INCLUDE)'	>> $@
-	@echo '# Modern asm feature level, consider upgrading nasm/yasm before decreasing feature_level'	>> $@
-	@echo 'FEAT_FLAGS = -DHAVE_AS_KNOWS_AVX512 -DAS_FEATURE_LEVEL=10'	>> $@
-	@echo 'CFLAGS_REL = -O2 -DNDEBUG /Z7 /MD /Gy'		>> $@
-	@echo 'CFLAGS_DBG = -Od -DDEBUG /Z7 /MDd'			>> $@
+	@echo 'CFLAGS_REL = -O2 -DNDEBUG /Z7 /Gy'		>> $@
+	@echo 'CFLAGS_DBG = -Od -DDEBUG /Z7'			>> $@
 	@echo 'LINKFLAGS  = -nologo -incremental:no -debug'	>> $@
-	@echo 'CFLAGS     = $$(CFLAGS_REL) -nologo -D_USE_MATH_DEFINES $$(FEAT_FLAGS) $$(INCLUDES) $$(D)'	>> $@
-	@echo 'AFLAGS     = -f win64 $$(FEAT_FLAGS) $$(INCLUDES) $$(D)'	>> $@
+	@echo 'CFLAGS     = $$(CFLAGS_REL) -nologo -D_USE_MATH_DEFINES -DISAL_DEPRECATED_INTERNAL $$(INCLUDES) $$(D) /W3'	>> $@
+	@echo 'AFLAGS     = -f win64 $$(INCLUDES) $$(D)'	>> $@
 	@echo 'CC         = cl'			>> $@
 	@echo '# or CC    = icl -Qstd=c99'	>> $@
 	@echo 'AS         = nasm'		>> $@
@@ -41,17 +39,26 @@ Makefile.nmake tst.nmake: FORCE
 	@echo '$$?'			>> $@
 	@echo '<<'			>> $@
 	@echo ''			>> $@
+	@echo '!IF [rc] == 0'		>> $@
+	@echo 'isa-l.dll: isa-l.res'	>> $@
+	@echo '!ELSE'			>> $@
+	@echo '!MESSAGE Optionally install rc to set file version info' >> $@
+	@echo '!ENDIF'			>> $@
+	@echo ''			>> $@
 	@echo 'isa-l.dll: $$(objs)'	>> $@
 	@echo '	link -out:$$@ -dll -def:isa-l.def $$(LINKFLAGS) @<<'	>> $@
 	@echo '$$?'			>> $@
 	@echo '<<'			>> $@
+	@echo ''			>> $@
+	@echo 'isa-l.res: isa-l.h'	>> $@
+	@echo '	rc /fo $$@ isa-l.rc'	>> $@
 	@echo ''			>> $@
 	@$(foreach b, $(units), \
 		printf "{%s}.c.obj:\n\t\$$(CC) \$$(CFLAGS) /c -Fo\$$@ \$$?\n{%s}.asm.obj:\n\t\$$(AS) \$$(AFLAGS) -o \$$@ \$$?\n\n" $(b) $(b) >> $@; )
 	@echo ''			>> $@
 ifneq (,$(examples))
 	@echo "# Examples"	>> $@
-	@echo -n 'ex =' >> $@
+	@printf 'ex =' >> $@
 	@$(foreach ex, $(notdir $(examples)), printf " %s\n\t%s.exe" \\ $(ex) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
@@ -66,7 +73,7 @@ endif
 	@echo '	link /out:$$@ $$(LINKFLAGS) isa-l.lib $$?'	>> $@
 	@echo ''			>> $@
 	@echo '# Check tests'		>> $@
-	@echo -n 'checks =' 		>> $@
+	@printf 'checks =' 		>> $@
 	@$(foreach check, $(notdir $(check_tests)), printf " %s\n\t%s.exe" \\ $(check) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
@@ -76,7 +83,7 @@ endif
 	@echo '	!$$?'			>> $@
 	@echo ''			>> $@
 	@echo '# Unit tests'		>> $@
-	@echo -n 'tests =' 		>> $@
+	@printf 'tests =' 		>> $@
 	@$(foreach test, $(notdir $(unit_tests)), printf " %s\n\t%s.exe" \\ $(test) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
@@ -84,14 +91,16 @@ endif
 	@echo '$$(tests): $$(@B).obj'	>> $@
 	@echo ''			>> $@
 	@echo '# Performance tests'	>> $@
-	@echo -n 'perfs =' 		>> $@
+	@printf 'perfs =' 		>> $@
 	@$(foreach perf, $(notdir $(perf_tests)), printf " %s\n\t%s.exe" \\ $(perf) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
 	@echo 'perfs: lib $$(perfs)'	>> $@
 	@echo '$$(perfs): $$(@B).obj'	>> $@
+	@echo 'perf: $$(perfs)'	>> $@
+	@echo '	!$$?'			>> $@
 	@echo ''			>> $@
-	@echo -n 'progs ='		>> $@
+	@printf 'progs ='		>> $@
 	@$(foreach prog, $(notdir $(bin_PROGRAMS)), printf " %s\n\t%s.exe" \\ $(prog) >> $@; )
 	@echo ''			>> $@
 	@echo ''			>> $@
@@ -114,7 +123,9 @@ endif
 	@echo '	@echo #define ISAL_MAKE_VERSION(maj, min, patch)  ((maj) * 0x10000 + (min) * 0x100 + (patch))>> $$@' >> $@
 	@echo '	@echo #define ISAL_VERSION ISAL_MAKE_VERSION(ISAL_MAJOR_VERSION, ISAL_MINOR_VERSION, ISAL_PATCH_VERSION)>> $$@' >> $@
 	@echo '	@echo.>> $$@' >> $@
+	@echo '	@echo #ifndef RC_INVOKED>> $$@' >> $@
 	@for unit in $(sort $(extern_hdrs)); do echo "	@echo #include ^<isa-l/$$unit^>>> \$$@" | sed -e 's;include/;;' >> $@; done
+	@echo '	@echo #endif // RC_INVOKED>> $$@' >> $@
 	@echo '	@echo #endif //_ISAL_H_>> $$@' >> $@
 	@echo ''			>> $@
 	@echo 'clean:'					>> $@
@@ -126,6 +137,7 @@ endif
 	@echo '	-if exist isa-l.lib del isa-l.lib'	>> $@
 	@echo '	-if exist isa-l.dll del isa-l.dll'	>> $@
 	@echo '	-if exist isa-l.exp del isa-l.exp'	>> $@
+	@echo '	-if exist isa-l.res del isa-l.res'	>> $@
 	@echo ''		>> $@
 	$(if $(findstring igzip,$(units)),@echo 'zlib.lib:'	>> $@ )
 	@cat $(foreach unit,$(units), $(unit)/Makefile.am)  | sed  \
@@ -141,3 +153,5 @@ endif
 		-e 's/-lz/zlib.lib/' \
 		-e 's/ $$//' \
 			>> $@
+	$(if $(findstring igzip,$(units)), \
+		@awk '/^igzip_perf\.exe:  zlib\.lib$$/{printf "igzip_perf.exe: igzip_perf.obj igzip_perf_misc.obj isa-l.lib zlib.lib\n\tlink /out:$$@ $$(LINKFLAGS) igzip_perf.obj igzip_perf_misc.obj isa-l.lib zlib.lib\n"; next} {print}' $@ > $@.tmp && mv $@.tmp $@ )

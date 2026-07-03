@@ -43,10 +43,6 @@
 ;       Reference paper titled "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction"
 ;       URL: http://download.intel.com/design/intarch/papers/323102.pdf
 ;
-;
-;       sample yasm command line:
-;       yasm -f x64 -f elf64 -X gnu -g dwarf2 crc32_gzip_refl_by8
-;
 ;       As explained here:
 ;       http://docs.oracle.com/javase/7/docs/api/java/util/zip/package-summary.html
 ;       CRC-32 checksum is described in RFC 1952
@@ -54,14 +50,19 @@
 ;       http://www.ietf.org/rfc/rfc1952.txt
 
 %include "reg_sizes.asm"
+%include "include/crc.inc"
 
 %ifndef FUNCTION_NAME
 %define FUNCTION_NAME crc32_gzip_refl_by16_10
 %endif
 
-%if (AS_FEATURE_LEVEL) >= 10
+%ifndef fetch_dist
+%define	fetch_dist	1536
+%endif
 
-%define	fetch_dist	1024
+%ifndef PREFETCH
+%define PREFETCH        prefetcht0
+%endif
 
 [bits 64]
 default rel
@@ -83,34 +84,28 @@ section .text
 	%xdefine	arg1_low32 edi
 %endif
 
-%define TMP 16*0
-%ifidn __OUTPUT_FORMAT__, win64
-	%define XMM_SAVE 16*2
-	%define VARIABLE_OFFSET 16*12+8
-%else
-	%define VARIABLE_OFFSET 16*2+8
-%endif
-
 align 16
 mk_global FUNCTION_NAME, function
 FUNCTION_NAME:
 	endbranch
 
 	not		arg1_low32
-	sub		rsp, VARIABLE_OFFSET
+	lea		r10, [rel crc32_gzip_refl_const]
 
 %ifidn __OUTPUT_FORMAT__, win64
+	sub		rsp, (16*10 + 8)
+
 	; push the xmm registers into the stack to maintain
-	vmovdqa		[rsp + XMM_SAVE + 16*0], xmm6
-	vmovdqa		[rsp + XMM_SAVE + 16*1], xmm7
-	vmovdqa		[rsp + XMM_SAVE + 16*2], xmm8
-	vmovdqa		[rsp + XMM_SAVE + 16*3], xmm9
-	vmovdqa		[rsp + XMM_SAVE + 16*4], xmm10
-	vmovdqa		[rsp + XMM_SAVE + 16*5], xmm11
-	vmovdqa		[rsp + XMM_SAVE + 16*6], xmm12
-	vmovdqa		[rsp + XMM_SAVE + 16*7], xmm13
-	vmovdqa		[rsp + XMM_SAVE + 16*8], xmm14
-	vmovdqa		[rsp + XMM_SAVE + 16*9], xmm15
+	vmovdqa		[rsp + 16*0], xmm6
+	vmovdqa		[rsp + 16*1], xmm7
+	vmovdqa		[rsp + 16*2], xmm8
+	vmovdqa		[rsp + 16*3], xmm9
+	vmovdqa		[rsp + 16*4], xmm10
+	vmovdqa		[rsp + 16*5], xmm11
+	vmovdqa		[rsp + 16*6], xmm12
+	vmovdqa		[rsp + 16*7], xmm13
+	vmovdqa		[rsp + 16*8], xmm14
+	vmovdqa		[rsp + 16*9], xmm15
 %endif
 
 	; check if smaller than 256B
@@ -124,7 +119,7 @@ FUNCTION_NAME:
 	vmovdqu8	zmm0, [arg2+16*0]
 	vmovdqu8	zmm4, [arg2+16*4]
 	vpxorq		zmm0, zmm10
-	vbroadcasti32x4	zmm10, [rk3]	;xmm10 has rk3 and rk4
+	vbroadcasti32x4	zmm10, [r10 + crc_fold_const_fold_8x128b]	;xmm10 has rk3 and rk4
 					;imm value of pclmulqdq instruction will determine which constant to use
 
 	sub		arg3, 256
@@ -133,34 +128,62 @@ FUNCTION_NAME:
 
 	vmovdqu8	zmm7, [arg2+16*8]
 	vmovdqu8	zmm8, [arg2+16*12]
-	vbroadcasti32x4 zmm16, [rk_1]	;zmm16 has rk-1 and rk-2
+	vbroadcasti32x4 zmm16, [r10 + crc_fold_const_fold_16x128b]	;zmm16 has rk-1 and rk-2
 	sub		arg3, 256
 
+%if fetch_dist != 0
+	; check if there is at least 1.5KB (fetch distance) + 256B in the buffer
+        cmp     arg3, (fetch_dist + 256)
+        jb      .fold_256_B_loop
+
+align 16
+.fold_and_prefetch_256_B_loop:
+	add		arg2, 256
+	PREFETCH	[arg2+fetch_dist+0]
+	vpclmulqdq	zmm1, zmm0, zmm16, 0x10
+	vpclmulqdq	zmm0, zmm0, zmm16, 0x01
+	vpternlogq	zmm0, zmm1, [arg2+16*0], 0x96
+
+	PREFETCH	[arg2+fetch_dist+64]
+	vpclmulqdq	zmm2, zmm4, zmm16, 0x10
+	vpclmulqdq	zmm4, zmm4, zmm16, 0x01
+	vpternlogq	zmm4, zmm2, [arg2+16*4], 0x96
+
+	PREFETCH	[arg2+fetch_dist+64*2]
+	vpclmulqdq	zmm3, zmm7, zmm16, 0x10
+	vpclmulqdq	zmm7, zmm7, zmm16, 0x01
+	vpternlogq	zmm7, zmm3, [arg2+16*8], 0x96
+
+	PREFETCH	[arg2+fetch_dist+64*3]
+	vpclmulqdq	zmm5, zmm8, zmm16, 0x10
+	vpclmulqdq	zmm8, zmm8, zmm16, 0x01
+	vpternlogq	zmm8, zmm5, [arg2+16*12], 0x96
+
+	sub		arg3, 256
+
+	; check if there is another 1.5KB (fetch distance) + 256B in the buffer
+        cmp             arg3, (fetch_dist + 256)
+	jge     	.fold_and_prefetch_256_B_loop
+%endif ; fetch_dist != 0
+
+align 16
 .fold_256_B_loop:
 	add		arg2, 256
-	vmovdqu8	zmm3, [arg2+16*0]
 	vpclmulqdq	zmm1, zmm0, zmm16, 0x10
-	vpclmulqdq	zmm2, zmm0, zmm16, 0x01
-	vpxorq		zmm0, zmm1, zmm2
-	vpxorq		zmm0, zmm0, zmm3
+	vpclmulqdq	zmm0, zmm0, zmm16, 0x01
+	vpternlogq	zmm0, zmm1, [arg2+16*0], 0x96
 
-	vmovdqu8	zmm9, [arg2+16*4]
-	vpclmulqdq	zmm5, zmm4, zmm16, 0x10
-	vpclmulqdq	zmm6, zmm4, zmm16, 0x01
-	vpxorq		zmm4, zmm5, zmm6
-	vpxorq		zmm4, zmm4, zmm9
+	vpclmulqdq	zmm2, zmm4, zmm16, 0x10
+	vpclmulqdq	zmm4, zmm4, zmm16, 0x01
+	vpternlogq	zmm4, zmm2, [arg2+16*4], 0x96
 
-	vmovdqu8	zmm11, [arg2+16*8]
-	vpclmulqdq	zmm12, zmm7, zmm16, 0x10
-	vpclmulqdq	zmm13, zmm7, zmm16, 0x01
-	vpxorq		zmm7, zmm12, zmm13
-	vpxorq		zmm7, zmm7, zmm11
+	vpclmulqdq	zmm3, zmm7, zmm16, 0x10
+	vpclmulqdq	zmm7, zmm7, zmm16, 0x01
+	vpternlogq	zmm7, zmm3, [arg2+16*8], 0x96
 
-	vmovdqu8	zmm17, [arg2+16*12]
-	vpclmulqdq	zmm14, zmm8, zmm16, 0x10
-	vpclmulqdq	zmm15, zmm8, zmm16, 0x01
-	vpxorq		zmm8, zmm14, zmm15
-	vpxorq		zmm8, zmm8, zmm17
+	vpclmulqdq	zmm5, zmm8, zmm16, 0x10
+	vpclmulqdq	zmm8, zmm8, zmm16, 0x01
+	vpternlogq	zmm8, zmm5, [arg2+16*12], 0x96
 
 	sub		arg3, 256
 	jge     	.fold_256_B_loop
@@ -179,47 +202,60 @@ FUNCTION_NAME:
 	vmovdqa32	zmm4, zmm8
 
 	add		arg3, 128
-	jmp		.fold_128_B_register
-
-
+	jmp		.less_than_128_B
 
 	; at this section of the code, there is 128*x+y (0<=y<128) bytes of buffer. The fold_128_B_loop
 	; loop will fold 128B at a time until we have 128+y Bytes of buffer
 
 	; fold 128B at a time. This section of the code folds 8 xmm registers in parallel
+align 16
 .fold_128_B_loop:
 	add		arg2, 128
-	vmovdqu8	zmm8, [arg2+16*0]
 	vpclmulqdq	zmm2, zmm0, zmm10, 0x10
-	vpclmulqdq	zmm1, zmm0, zmm10, 0x01
-	vpxorq		zmm0, zmm2, zmm1
-	vpxorq		zmm0, zmm0, zmm8
+	vpclmulqdq	zmm0, zmm0, zmm10, 0x01
+	vpternlogq	zmm0, zmm2, [arg2+16*0], 0x96
 
-	vmovdqu8	zmm9, [arg2+16*4]
 	vpclmulqdq	zmm5, zmm4, zmm10, 0x10
-	vpclmulqdq	zmm6, zmm4, zmm10, 0x01
-	vpxorq		zmm4, zmm5, zmm6
-	vpxorq		zmm4, zmm4, zmm9
+	vpclmulqdq	zmm4, zmm4, zmm10, 0x01
+	vpternlogq	zmm4, zmm5, [arg2+16*4], 0x96
 
 	sub		arg3, 128
 	jge		.fold_128_B_loop
 	;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 	add		arg2, 128
-	; at this point, the buffer pointer is pointing at the last y Bytes of the buffer, where 0 <= y < 128
-	; the 128B of folded data is in 8 of the xmm registers: xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7
+align 16
+.less_than_128_B:
+        ;; At this point, the buffer pointer is pointing at the last
+        ;; y bytes of the buffer, where 0 <= y < 128.
+        ;; The 128 bytes of folded data is in 2 of the zmm registers:
+        ;;     zmm0 and zmm4
 
+        cmp             arg3, -64
+        jl              .fold_128_B_register
+
+        vbroadcasti32x4 zmm10, [r10 + crc_fold_const_fold_4x128b]
+        ;; If there are still 64 bytes left, folds from 128 bytes to 64 bytes
+        ;; and handles the next 64 bytes
+        vpclmulqdq      zmm2, zmm0, zmm10, 0x10
+        vpclmulqdq      zmm0, zmm0, zmm10, 0x01
+        vpternlogq      zmm0, zmm2, zmm4, 0x96
+        add             arg3, 128
+
+        jmp             .fold_64B_loop
+
+align 16
 .fold_128_B_register:
 	; fold the 8 128b parts into 1 xmm register with different constants
-	vmovdqu8	zmm16, [rk9]		; multiply by rk9-rk16
-	vmovdqu8	zmm11, [rk17]		; multiply by rk17-rk20, rk1,rk2, 0,0
+	vmovdqu8	zmm16, [r10 + crc_fold_const_fold_7x128b]		; multiply by rk9-rk16
+	vmovdqu8	zmm11, [r10 + crc_fold_const_fold_3x128b]		; multiply by rk17-rk20, rk1,rk2, 0,0
 	vpclmulqdq	zmm1, zmm0, zmm16, 0x01
 	vpclmulqdq	zmm2, zmm0, zmm16, 0x10
 	vextracti64x2	xmm7, zmm4, 3		; save last that has no multiplicand
 
 	vpclmulqdq	zmm5, zmm4, zmm11, 0x01
 	vpclmulqdq	zmm6, zmm4, zmm11, 0x10
-	vmovdqa		xmm10, [rk1]		; Needed later in reduction loop
+	vmovdqa		xmm10, [r10 + crc_fold_const_fold_1x128b]		; Needed later in reduction loop
 	vpternlogq	zmm1, zmm2, zmm5, 0x96	; xor ABC
 	vpternlogq	zmm1, zmm6, zmm7, 0x96	; xor ABC
 
@@ -237,12 +273,11 @@ FUNCTION_NAME:
 	; we can fold 16 bytes at a time if y>=16
 	; continue folding 16B at a time
 
+align 16
 .16B_reduction_loop:
 	vpclmulqdq	xmm8, xmm7, xmm10, 0x1
 	vpclmulqdq	xmm7, xmm7, xmm10, 0x10
-	vpxor		xmm7, xmm8
-	vmovdqu		xmm0, [arg2]
-	vpxor		xmm7, xmm0
+        vpternlogq      xmm7, xmm8, [arg2], 0x96
 	add		arg2, 16
 	sub		arg3, 16
 	; instead of a cmp instruction, we utilize the flags with the jge instruction
@@ -254,6 +289,7 @@ FUNCTION_NAME:
 	;first, we reduce the data in the xmm7 register
 
 
+align 16
 .final_reduction_for_128:
 	add		arg3, 16
 	je		.128_done
@@ -262,6 +298,7 @@ FUNCTION_NAME:
 	; since we know that there was data before the pointer, we can offset
 	; the input pointer before the actual point, to receive exactly 16 bytes.
 	; after that the registers need to be adjusted.
+align 16
 .get_last_two_xmms:
 
 	vmovdqa		xmm2, xmm7
@@ -269,24 +306,24 @@ FUNCTION_NAME:
 
 	; get rid of the extra data that was loaded before
 	; load the shift constant
-	lea		rax, [pshufb_shf_table]
+	lea		rax, [rel shf_table_refl]
 	add		rax, arg3
 	vmovdqu		xmm0, [rax]
 
 	vpshufb		xmm7, xmm0
-	vpxor		xmm0, [mask3]
+	vpxor		xmm0, [rel shf_xor_mask]
 	vpshufb		xmm2, xmm0
 
 	vpblendvb	xmm2, xmm2, xmm1, xmm0
 	;;;;;;;;;;
 	vpclmulqdq	xmm8, xmm7, xmm10, 0x1
 	vpclmulqdq	xmm7, xmm7, xmm10, 0x10
-	vpxor		xmm7, xmm8
-	vpxor		xmm7, xmm2
+        vpternlogq      xmm7, xmm8, xmm2, 0x96
 
+align 16
 .128_done:
 	; compute crc of a 128-bit value
-	vmovdqa		xmm10, [rk5]
+	vmovdqa		xmm10, [r10 + crc_fold_const_fold_128b_to_64b]
 	vmovdqa		xmm0, xmm7
 
 	;64b fold
@@ -302,38 +339,39 @@ FUNCTION_NAME:
 
 
 	;barrett reduction
+align 16
 .barrett:
-	vpand		xmm7, [mask2]
+	vpand		xmm7, [lo32_clr_mask]
 	vmovdqa		xmm1, xmm7
 	vmovdqa		xmm2, xmm7
-	vmovdqa		xmm10, [rk7]
+	vmovdqa		xmm10, [r10 + crc_fold_const_barrett]
 
 	vpclmulqdq	xmm7, xmm10, 0
-	vpxor		xmm7, xmm2
-	vpand		xmm7, [mask]
+        vpternlogq      xmm7, xmm2, [hi64_mask], 0x28
 	vmovdqa		xmm2, xmm7
 	vpclmulqdq	xmm7, xmm10, 0x10
-	vpxor		xmm7, xmm2
-	vpxor		xmm7, xmm1
+        vpternlogq      xmm7, xmm2, xmm1, 0x96
 	vpextrd		eax, xmm7, 2
 
+align 16
 .cleanup:
 	not		eax
 
 
 %ifidn __OUTPUT_FORMAT__, win64
-	vmovdqa		xmm6, [rsp + XMM_SAVE + 16*0]
-	vmovdqa		xmm7, [rsp + XMM_SAVE + 16*1]
-	vmovdqa		xmm8, [rsp + XMM_SAVE + 16*2]
-	vmovdqa		xmm9, [rsp + XMM_SAVE + 16*3]
-	vmovdqa		xmm10, [rsp + XMM_SAVE + 16*4]
-	vmovdqa		xmm11, [rsp + XMM_SAVE + 16*5]
-	vmovdqa		xmm12, [rsp + XMM_SAVE + 16*6]
-	vmovdqa		xmm13, [rsp + XMM_SAVE + 16*7]
-	vmovdqa		xmm14, [rsp + XMM_SAVE + 16*8]
-	vmovdqa		xmm15, [rsp + XMM_SAVE + 16*9]
+	vmovdqa		xmm6, [rsp + 16*0]
+	vmovdqa		xmm7, [rsp + 16*1]
+	vmovdqa		xmm8, [rsp + 16*2]
+	vmovdqa		xmm9, [rsp + 16*3]
+	vmovdqa		xmm10, [rsp + 16*4]
+	vmovdqa		xmm11, [rsp + 16*5]
+	vmovdqa		xmm12, [rsp + 16*6]
+	vmovdqa		xmm13, [rsp + 16*7]
+	vmovdqa		xmm14, [rsp + 16*8]
+	vmovdqa		xmm15, [rsp + 16*9]
+
+	add		rsp, (16*10 + 8)
 %endif
-	add		rsp, VARIABLE_OFFSET
 	ret
 
 
@@ -349,19 +387,69 @@ align 16
 	cmp	arg3, 32
 	jl	.less_than_32
 
-	; if there is, load the constants
-	vmovdqa	xmm10, [rk1]    ; rk1 and rk2 in xmm10
+	vmovd	xmm1, arg1_low32	; get the initial crc value	; if there is, load the constants
 
-	vmovd	xmm0, arg1_low32	; get the initial crc value
+	cmp	arg3, 64
+	jl	.less_than_64
+
+        ;; receive the initial 64B data, xor the initial crc value
+        vmovdqu8        zmm0, [arg2]
+        vpxorq          zmm0, zmm1
+        add             arg2, 64
+        sub             arg3, 64
+
+        cmp             arg3, 64
+        jb              .reduce_64B
+
+        vbroadcasti32x4 zmm10, [r10 + crc_fold_const_fold_4x128b]
+
+align 16
+.fold_64B_loop:
+        vmovdqu8        zmm4, [arg2]
+        vpclmulqdq      zmm2, zmm0, zmm10, 0x10
+        vpclmulqdq      zmm0, zmm0, zmm10, 0x01
+        vpternlogq      zmm0, zmm2, zmm4, 0x96
+
+        add             arg2, 64
+        sub             arg3, 64
+
+        cmp             arg3, 64
+        jge             .fold_64B_loop
+
+align 16
+.reduce_64B:
+        ; Reduce from 64 bytes to 16 bytes
+	vmovdqu8	zmm11, [r10 + crc_fold_const_fold_3x128b]
+	vpclmulqdq	zmm1, zmm0, zmm11, 0x01
+	vpclmulqdq	zmm2, zmm0, zmm11, 0x10
+	vextracti64x2	xmm7, zmm0, 3		; save last that has no multiplicand
+        vpternlogq      zmm1, zmm2, zmm7, 0x96
+
+	vmovdqa		xmm10, [r10 + crc_fold_const_fold_1x128b_b] ; Needed later in reduction loop
+
+	vshufi64x2      zmm8, zmm1, zmm1, 0x4e ; Swap 1,0,3,2 - 01 00 11 10
+	vpxorq          ymm8, ymm8, ymm1
+	vextracti64x2   xmm5, ymm8, 1
+	vpxorq          xmm7, xmm5, xmm8
+
+        sub             arg3, 16
+        jns             .16B_reduction_loop ; At least 16 bytes of data to digest
+        jmp             .final_reduction_for_128
+
+align 16
+.less_than_64:
+	;; if there is, load the constants
+	vmovdqa	xmm10, [r10 + crc_fold_const_fold_1x128b_b]
+
 	vmovdqu	xmm7, [arg2]		; load the plaintext
-	vpxor	xmm7, xmm0
+	vpxor	xmm7, xmm1              ; xmm1 already has initial crc value
 
-	; update the buffer pointer
+	;; update the buffer pointer
 	add	arg2, 16
 
-	; update the counter. subtract 32 instead of 16 to save one instruction from the loop
+        ;; update the counter
+        ;; - subtract 32 instead of 16 to save one instruction from the loop
 	sub	arg3, 32
-
 	jmp	.16B_reduction_loop
 
 
@@ -382,67 +470,24 @@ align 16
 	vpxor	xmm7, xmm0		; xor the initial crc value
 	add	arg2, 16
 	sub	arg3, 16
-	vmovdqa	xmm10, [rk1]		; rk1 and rk2 in xmm10
+	vmovdqa	xmm10, [r10 + crc_fold_const_fold_1x128b]		; rk1 and rk2 in xmm10
 	jmp	.get_last_two_xmms
 
 align 16
 .less_than_16_left:
-	; use stack space to load data less than 16 bytes, zero-out the 16B in memory first.
+        xor     rax, rax
+        bts     rax, arg3
+        dec     rax
+        kmovw   k2, eax
+        vmovdqu8 xmm7{k2}{z}, [arg2]
 
-	vpxor	xmm1, xmm1
-	mov	r11, rsp
-	vmovdqa	[r11], xmm1
-
-	cmp	arg3, 4
-	jl	.only_less_than_4
-
-	; backup the counter value
-	mov	r9, arg3
-	cmp	arg3, 8
-	jl	.less_than_8_left
-
-	; load 8 Bytes
-	mov	rax, [arg2]
-	mov	[r11], rax
-	add	r11, 8
-	sub	arg3, 8
-	add	arg2, 8
-.less_than_8_left:
-
-	cmp	arg3, 4
-	jl	.less_than_4_left
-
-	; load 4 Bytes
-	mov	eax, [arg2]
-	mov	[r11], eax
-	add	r11, 4
-	sub	arg3, 4
-	add	arg2, 4
-.less_than_4_left:
-
-	cmp	arg3, 2
-	jl	.less_than_2_left
-
-	; load 2 Bytes
-	mov	ax, [arg2]
-	mov	[r11], ax
-	add	r11, 2
-	sub	arg3, 2
-	add	arg2, 2
-.less_than_2_left:
-	cmp	arg3, 1
-	jl	.zero_left
-
-	; load 1 Byte
-	mov	al, [arg2]
-	mov	[r11], al
-
-.zero_left:
-	vmovdqa	xmm7, [rsp]
 	vpxor	xmm7, xmm0	; xor the initial crc value
 
-	lea	rax,[pshufb_shf_table]
-	vmovdqu	xmm0, [rax + r9]
+	cmp	arg3, 4
+	jb	.only_less_than_4
+
+	lea	rax, [rel shf_table_refl]
+	vmovdqu	xmm0, [rax + arg3]
 	vpshufb	xmm7,xmm0
 	jmp	.128_done
 
@@ -452,118 +497,11 @@ align 16
 	vpxor	xmm7, xmm0      ; xor the initial crc value
 	jmp	.128_done
 
+align 16
 .only_less_than_4:
-	cmp	arg3, 3
-	jl	.only_less_than_3
+        lea     r11, [rel tail_shuf_refl]
+        vmovdqu	xmm0, [r11 + arg3]
+        vpshufb	xmm7, xmm0
+        jmp	.barrett
 
-	; load 3 Bytes
-	mov	al, [arg2]
-	mov	[r11], al
-
-	mov	al, [arg2+1]
-	mov	[r11+1], al
-
-	mov	al, [arg2+2]
-	mov	[r11+2], al
-
-	vmovdqa	xmm7, [rsp]
-	vpxor	xmm7, xmm0	; xor the initial crc value
-
-	vpslldq	xmm7, 5
-	jmp	.barrett
-
-.only_less_than_3:
-	cmp	arg3, 2
-	jl	.only_less_than_2
-
-	; load 2 Bytes
-	mov	al, [arg2]
-	mov	[r11], al
-
-	mov	al, [arg2+1]
-	mov	[r11+1], al
-
-	vmovdqa	xmm7, [rsp]
-	vpxor	xmm7, xmm0	; xor the initial crc value
-
-	vpslldq	xmm7, 6
-	jmp	.barrett
-
-.only_less_than_2:
-	; load 1 Byte
-	mov	al, [arg2]
-	mov	[r11], al
-
-	vmovdqa	xmm7, [rsp]
-	vpxor	xmm7, xmm0      ; xor the initial crc value
-
-	vpslldq	xmm7, 7
-	jmp	.barrett
-
-section .data
-align 32
-
-%ifndef USE_CONSTS
-; precomputed constants
-rk_1: dq 0x00000000e95c1271
-rk_2: dq 0x00000000ce3371cb
-rk1:  dq 0x00000000ccaa009e
-rk2:  dq 0x00000001751997d0
-rk3:  dq 0x000000014a7fe880
-rk4:  dq 0x00000001e88ef372
-rk5:  dq 0x00000000ccaa009e
-rk6:  dq 0x0000000163cd6124
-rk7:  dq 0x00000001f7011640
-rk8:  dq 0x00000001db710640
-rk9:  dq 0x00000001d7cfc6ac
-rk10: dq 0x00000001ea89367e
-rk11: dq 0x000000018cb44e58
-rk12: dq 0x00000000df068dc2
-rk13: dq 0x00000000ae0b5394
-rk14: dq 0x00000001c7569e54
-rk15: dq 0x00000001c6e41596
-rk16: dq 0x0000000154442bd4
-rk17: dq 0x0000000174359406
-rk18: dq 0x000000003db1ecdc
-rk19: dq 0x000000015a546366
-rk20: dq 0x00000000f1da05aa
-
-rk_1b: dq 0x00000000ccaa009e
-rk_2b: dq 0x00000001751997d0
-	dq 0x0000000000000000
-	dq 0x0000000000000000
-%else
-INCLUDE_CONSTS
-%endif
-
-pshufb_shf_table:
-; use these values for shift constants for the pshufb instruction
-; different alignments result in values as shown:
-;       dq 0x8887868584838281, 0x008f8e8d8c8b8a89 ; shl 15 (16-1) / shr1
-;       dq 0x8988878685848382, 0x01008f8e8d8c8b8a ; shl 14 (16-3) / shr2
-;       dq 0x8a89888786858483, 0x0201008f8e8d8c8b ; shl 13 (16-4) / shr3
-;       dq 0x8b8a898887868584, 0x030201008f8e8d8c ; shl 12 (16-4) / shr4
-;       dq 0x8c8b8a8988878685, 0x04030201008f8e8d ; shl 11 (16-5) / shr5
-;       dq 0x8d8c8b8a89888786, 0x0504030201008f8e ; shl 10 (16-6) / shr6
-;       dq 0x8e8d8c8b8a898887, 0x060504030201008f ; shl 9  (16-7) / shr7
-;       dq 0x8f8e8d8c8b8a8988, 0x0706050403020100 ; shl 8  (16-8) / shr8
-;       dq 0x008f8e8d8c8b8a89, 0x0807060504030201 ; shl 7  (16-9) / shr9
-;       dq 0x01008f8e8d8c8b8a, 0x0908070605040302 ; shl 6  (16-10) / shr10
-;       dq 0x0201008f8e8d8c8b, 0x0a09080706050403 ; shl 5  (16-11) / shr11
-;       dq 0x030201008f8e8d8c, 0x0b0a090807060504 ; shl 4  (16-12) / shr12
-;       dq 0x04030201008f8e8d, 0x0c0b0a0908070605 ; shl 3  (16-13) / shr13
-;       dq 0x0504030201008f8e, 0x0d0c0b0a09080706 ; shl 2  (16-14) / shr14
-;       dq 0x060504030201008f, 0x0e0d0c0b0a090807 ; shl 1  (16-15) / shr15
-dq 0x8786858483828100, 0x8f8e8d8c8b8a8988
-dq 0x0706050403020100, 0x000e0d0c0b0a0908
-
-mask:  dq     0xFFFFFFFFFFFFFFFF, 0x0000000000000000
-mask2: dq     0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFF
-mask3: dq     0x8080808080808080, 0x8080808080808080
-
-%else  ; Assembler doesn't understand these opcodes. Add empty symbol for windows.
-%ifidn __OUTPUT_FORMAT__, win64
-global no_ %+ FUNCTION_NAME
-no_ %+ FUNCTION_NAME %+ :
-%endif
-%endif ; (AS_FEATURE_LEVEL) >= 10
+%include "crc_const_extern.asm"
